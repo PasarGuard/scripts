@@ -205,6 +205,30 @@ assert_eq "$(format_backup_interval "" "0 7 * * *")" "0 7 * * *"                
 assert_eq "$(format_backup_interval "")"   "Unknown"                             "format: empty -> Unknown default"
 
 # -----------------------------------------------------------------------
+# backup_telegram_caption
+# -----------------------------------------------------------------------
+cap_time="2026-12-05 23:40:00 +0330"
+cap_base="backup_20261205234000"
+cap=$(backup_telegram_caption "1.2.3.4" "$cap_time" "$cap_base.part01.zip" 1 3 part_zip)
+assert_eq "$cap" "📦 <b>Backup</b> · <code>1.2.3.4</code> · Part 1/3" "caption: earlier part is one line"
+cap=$(backup_telegram_caption "1.2.3.4" "$cap_time" "$cap_base.part03.zip" 3 3 part_zip)
+assert_true "caption: last part folds the guide" grep -Fq '<blockquote expandable><b>How to extract</b>' <<<"$cap"
+assert_true "caption: part guide counts the parts" grep -Fq 'Download all 3 parts' <<<"$cap"
+assert_true "caption: part join is HTML-escaped" grep -Fq "cat $cap_base.part*.zip &gt; $cap_base.zip</code>" <<<"$cap"
+assert_true "caption: part join for Windows" grep -Fq "copy /b $cap_base.part*.zip $cap_base.zip" <<<"$cap"
+assert_true "caption: part restore starts at part01" grep -Fq "pasarguard restore $cap_base.part01.zip" <<<"$cap"
+cap=$(backup_telegram_caption "<ip>" "$cap_time" "$cap_base.zip" 1 1 zip)
+assert_false "caption: single file has no part counter" grep -Fq 'Part' <<<"$cap"
+assert_true "caption: server IP is HTML-escaped" grep -Fq '<code>&lt;ip&gt;</code>' <<<"$cap"
+assert_true "caption: single file extracts with unzip" grep -Fq "unzip $cap_base.zip" <<<"$cap"
+cap=$(backup_telegram_caption "1.2.3.4" "$cap_time" "backup_old.tar.gz" 1 1 tar)
+assert_false "caption: legacy modes get no guide" grep -Fq '<blockquote' <<<"$cap"
+cap=$(backup_telegram_caption "Unknown IP" "$cap_time" "$cap_base.part99.zip" 99 99 part_zip)
+assert_true "caption: 99-part guide keeps the real count within 1024" grep -Fq 'Download all 99 parts' <<<"$cap"
+cap=$(backup_telegram_caption "1.2.3.4" "$cap_time" "backup_$(printf 'a%.0s' {1..400}).zip" 1 1 zip)
+assert_false "caption: guide is dropped past Telegram's 1024 limit" grep -Fq '<blockquote' <<<"$cap"
+
+# -----------------------------------------------------------------------
 # pg_dump_index_filename
 # -----------------------------------------------------------------------
 assert_eq "$(pg_dump_index_filename 1)"   "db-001.sql" "index_filename: 1"
