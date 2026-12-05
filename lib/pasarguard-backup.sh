@@ -239,11 +239,20 @@ telegram_html_escape() {
     printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
 }
 
+# Succeed when an HTML caption fits Telegram's limit, which counts the text
+# after parsing: tags stripped, entities decoded (&amp; last).
+telegram_caption_fits() {
+    local visible
+    visible=$(printf '%s' "$1" | sed -e 's/<[^>]*>//g' -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&amp;/\&/g')
+    # 1020, not 1024: Telegram counts each of the two emoji as two UTF-16 units.
+    [ "${#visible}" -le 1020 ]
+}
+
 # Print the HTML caption for part INDEX of TOTAL. Only the last part carries
 # the extract/restore guide, folded into an expandable quote.
 backup_telegram_caption() {
     local server_ip="$1" backup_time="$2" part_name="$3" index="$4" total="$5" mode="$6"
-    local name base guide full caption
+    local name base guide full caption win_parts i
     name=$(telegram_html_escape "$part_name")
     caption="📦 <b>Backup</b> · <code>$(telegram_html_escape "$server_ip")</code>"
     if [ "$total" -gt 1 ]; then
@@ -268,11 +277,16 @@ Copy the file to the server and run:
             ;;
         part_zip)
             base="${name%%.part*}"
+            # Explicit list: a copy /b wildcard joins in file-system order, which FAT/exFAT do not sort.
+            win_parts="$base.part01.zip"
+            for ((i = 2; i <= total; i++)); do
+                win_parts+=$(printf '+%s.part%02d.zip' "$base" "$i")
+            done
             guide="<b>How to extract</b>
 1. Download all $total parts into one folder. A single part cannot be opened on its own.
 2. Join them into one archive:
 • Linux / macOS: <code>cat $base.part*.zip &gt; $base.zip</code>
-• Windows (Command Prompt): <code>copy /b $base.part*.zip $base.zip</code>
+• Windows (Command Prompt): <code>copy /b $win_parts $base.zip</code>
 3. Extract <code>$base.zip</code> like any ZIP file.
 
 <b>How to restore</b>
@@ -287,8 +301,12 @@ Copy all parts into one folder on the server and run:
     esac
 
     full="$caption"$'\n'"<blockquote expandable>$guide</blockquote>"
-    # Telegram rejects the whole upload when a caption exceeds 1024 characters.
-    if [ "${#full}" -le 1024 ]; then
+    # shortcut: when every part does not fit in the caption, Windows falls back to a wildcard join, ordered on NTFS only.
+    if [ "$mode" = part_zip ] && ! telegram_caption_fits "$full"; then
+        full="${full/"$win_parts"/"$base.part*.zip"}"
+    fi
+    # Telegram rejects the whole upload when a caption is too long.
+    if telegram_caption_fits "$full"; then
         caption="$full"
     fi
     printf '%s' "$caption"
