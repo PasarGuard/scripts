@@ -234,6 +234,84 @@ database_backup_looks_restorable() {
     esac
 }
 
+# Escape text for a Telegram HTML caption.
+telegram_html_escape() {
+    printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+}
+
+# Succeed when an HTML caption fits Telegram's limit, which counts the text
+# after parsing: tags stripped, entities decoded (&amp; last).
+telegram_caption_fits() {
+    local visible
+    visible=$(printf '%s' "$1" | sed -e 's/<[^>]*>//g' -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&amp;/\&/g')
+    # 1020, not 1024: Telegram counts each of the two emoji as two UTF-16 units.
+    [ "${#visible}" -le 1020 ]
+}
+
+# Print the HTML caption for part INDEX of TOTAL. Only the last part carries
+# the extract/restore guide, folded into an expandable quote.
+backup_telegram_caption() {
+    local server_ip="$1" backup_time="$2" part_name="$3" index="$4" total="$5" mode="$6"
+    local name base guide full caption win_parts i
+    name=$(telegram_html_escape "$part_name")
+    caption="📦 <b>Backup</b> · <code>$(telegram_html_escape "$server_ip")</code>"
+    if [ "$total" -gt 1 ]; then
+        caption+=" · Part $index/$total"
+    fi
+    if [ "$index" -lt "$total" ]; then
+        printf '%s' "$caption"
+        return 0
+    fi
+    caption+=$'\n'"⏰ <code>$(telegram_html_escape "$backup_time")</code>"
+
+    case "$mode" in
+        zip)
+            guide="<b>How to extract</b>
+• Windows: right-click the file → Extract All
+• macOS: double-click the file
+• Linux: <code>unzip $name</code>
+
+<b>How to restore</b>
+Copy the file to the server and run:
+<code>pasarguard restore $name</code>"
+            ;;
+        part_zip)
+            base="${name%%.part*}"
+            # Explicit list: a copy /b wildcard joins in file-system order, which FAT/exFAT do not sort.
+            win_parts="$base.part01.zip"
+            for ((i = 2; i <= total; i++)); do
+                win_parts+=$(printf '+%s.part%02d.zip' "$base" "$i")
+            done
+            guide="<b>How to extract</b>
+1. Download all $total parts into one folder. A single part cannot be opened on its own.
+2. Join them into one archive:
+• Linux / macOS: <code>cat $base.part*.zip &gt; $base.zip</code>
+• Windows (Command Prompt): <code>copy /b $win_parts $base.zip</code>
+3. Extract <code>$base.zip</code> like any ZIP file.
+
+<b>How to restore</b>
+Copy all parts into one folder on the server and run:
+<code>pasarguard restore $base.part01.zip</code>"
+            ;;
+        *)
+            # shortcut: legacy split_zip/tar uploads get no guide; backup_command only produces zip and part_zip.
+            printf '%s' "$caption"
+            return 0
+            ;;
+    esac
+
+    full="$caption"$'\n'"<blockquote expandable>$guide</blockquote>"
+    # shortcut: when every part does not fit in the caption, Windows falls back to a wildcard join, ordered on NTFS only.
+    if [ "$mode" = part_zip ] && ! telegram_caption_fits "$full"; then
+        full="${full/"$win_parts"/"$base.part*.zip"}"
+    fi
+    # Telegram rejects the whole upload when a caption is too long.
+    if telegram_caption_fits "$full"; then
+        caption="$full"
+    fi
+    printf '%s' "$caption"
+}
+
 # Upload completed backup archive(s) to configured Telegram chat, supporting multipart archives.
 send_backup_to_telegram() {
     local requested_timestamp="${1:-}"
@@ -308,7 +386,6 @@ send_backup_to_telegram() {
     fi
 
     local backup_paths=()
-    local uploaded_files=()
     local cleanup_dir=""
     local extraction_mode="zip"
 
@@ -374,20 +451,21 @@ send_backup_to_telegram() {
     fi
 
     local backup_time=$(date "+%Y-%m-%d %H:%M:%S %Z")
+    local part_index=0
 
     for part in "${backup_paths[@]}"; do
         local part_name=$(basename "$part")
         local custom_filename="$part_name"
+        part_index=$((part_index + 1))
+        local caption
+        caption=$(backup_telegram_caption "$server_ip" "$backup_time" "$custom_filename" \
+            "$part_index" "${#backup_paths[@]}" "$extraction_mode")
 
-        local escaped_server_ip=$(printf '%s' "$server_ip" | sed 's/[_*\[\]()~`>#+\-=|{}!.]/\\&/g')
-        local escaped_filename=$(printf '%s' "$custom_filename" | sed 's/[_*\[\]()~`>#+\-=|{}!.]/\\&/g')
-        local escaped_time=$(printf '%s' "$backup_time" | sed 's/[_*\[\]()~`>#+\-=|{}!.]/\\&/g')
-        local caption="📦 *Backup Information*\n🌐 *Server IP*: \`$escaped_server_ip\`\n📁 *Backup File*: \`$escaped_filename\`\n⏰ *Backup Time*: \`$escaped_time\`"
-
+        # --form-string: with -F, curl reads a value starting with "<" from a file.
         local response=$(curl "${curl_proxy_args[@]}" -s -w "\n%{http_code}" -F chat_id="$BACKUP_TELEGRAM_CHAT_ID" \
             -F document=@"$part;filename=$custom_filename" \
-            -F caption="$(printf '%b' "$caption")" \
-            -F parse_mode="MarkdownV2" \
+            --form-string caption="$caption" \
+            -F parse_mode="HTML" \
             "https://api.telegram.org/bot$BACKUP_TELEGRAM_BOT_KEY/sendDocument" 2>&1)
 
         local http_code=$(echo "$response" | tail -n1)
@@ -396,7 +474,6 @@ send_backup_to_telegram() {
         if [ "$http_code" == "200" ]; then
             # Check if response contains "ok":true
             if echo "$response_body" | grep -q '"ok":true'; then
-                uploaded_files+=("$custom_filename")
                 colorized_echo green "Backup part $custom_filename successfully sent to Telegram."
             else
                 # Extract error message from Telegram response
@@ -411,42 +488,6 @@ send_backup_to_telegram() {
             echo "Telegram API Response: $response_body" >&2
         fi
     done
-
-    if [ ${#uploaded_files[@]} -gt 0 ]; then
-        local files_list=""
-        for file in "${uploaded_files[@]}"; do
-            files_list+="- $file"$'\n'
-        done
-        files_list="${files_list%$'\n'}"
-
-        local info_message=$'📦 Backup Upload Summary\n'
-        info_message+=$'──────────────────────\n'
-        info_message+="🌐 Server IP: $server_ip"$'\n'
-        info_message+="⏰ Time: $backup_time"$'\n'
-        info_message+=$'\n✅ Files Uploaded:\n'
-        info_message+="$files_list"$'\n'
-        info_message+=$'\n📂 Extraction Guide:\n'
-        if [ "$extraction_mode" = "part_zip" ]; then
-            info_message+=$'🪟 Windows: Rebuild the archive first, e.g. copy /b backup_xxx.part01.zip+backup_xxx.part02.zip+... backup_xxx.zip, then extract backup_xxx.zip with 7-Zip.\n'
-            info_message+=$'🐧 Linux: Run cat backup_xxx.part*.zip > backup_xxx.zip && unzip backup_xxx.zip.\n'
-            info_message+=$'🍎 macOS: Run cat backup_xxx.part*.zip > backup_xxx.zip && unzip backup_xxx.zip.\n'
-            info_message+=$'⚠️ Always download every .partNN.zip file before rebuilding the archive.'
-        elif [ "$extraction_mode" = "split_zip" ]; then
-            info_message+=$'🪟 Windows: Install and use 7-Zip. Place the .zip and every .zXX part together, then start extraction from the .zip file.\n'
-            info_message+=$'🐧 Linux: Run unzip (e.g., unzip backup_xxx.zip) with all .zXX parts in the same directory.\n'
-            info_message+=$'🍎 macOS: Use Archive Utility or run unzip backup_xxx.zip from Terminal with the .zXX parts beside the .zip file.\n'
-            info_message+=$'⚠️ Always download the .zip and every .zXX part before extracting.'
-        else
-            info_message+=$'🪟 Windows: Extract the uploaded archive with 7-Zip.\n'
-            info_message+=$'🐧 Linux: Run unzip backup_xxx.zip.\n'
-            info_message+=$'🍎 macOS: Open the archive with Archive Utility or run unzip backup_xxx.zip.\n'
-            info_message+=$'⚠️ Download the complete archive before extracting.'
-        fi
-
-        curl "${curl_proxy_args[@]}" -s -X POST "https://api.telegram.org/bot$BACKUP_TELEGRAM_BOT_KEY/sendMessage" \
-            -d chat_id="$BACKUP_TELEGRAM_CHAT_ID" \
-            -d text="$info_message" >/dev/null 2>&1 || true
-    fi
 
     if [ -n "$cleanup_dir" ]; then
         rm -rf "$cleanup_dir"
