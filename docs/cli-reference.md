@@ -199,6 +199,24 @@ pg-node [command] [options]
 
 ### Node Command Reference
 
+#### Install from Add Node
+
+In the panel, open **Add Node > Install**. Choose a name and core. Use the IP address or DNS name the panel will connect to. The installer uses this address in the certificate. Check the displayed panel URL, copy the complete command and run it as root on a fresh server in Bash. Keep the command private. The short-lived credentials can remain in shell history.
+
+The command downloads and checks the installer, generates the node key and certificate on the server and starts the services. Installation requires access to the software downloads. Missing progress reports or an untrusted or unreachable panel do not prevent local installation. Only verified HTTPS is used for automatic registration. If the panel cannot confirm receipt, paste the server's `pasarguard://` string into Add Node over HTTPS or an SSH tunnel. The string contains a reusable API key. Never send it in chat, logs or support tickets.
+
+If the panel already received the registration but cannot connect, check the address, firewall, service ports and certificate names, then retry in the panel. Keep maintenance disabled if you do not need remote maintenance.
+
+#### `connection-string ADDRESS`
+
+Print a connection string locally for a compatible existing node or recover it after an unattended install. Run this in a private terminal with Python 3 and OpenSSL installed. Replace the example address with the name or IP used by the panel.
+
+```bash
+sudo pg-node connection-string node.example.org
+```
+
+This reads the local configuration, the systemd installation state and the certificate on disk. Check the preview before import, especially if port forwarding changes the external ports. Export requires a lowercase UUID in standard hyphenated form. The pin identifies the current leaf certificate. For a rotating public certificate, choose manual setup with public trust. Replacing a pinned certificate requires updating the pin through a trusted channel.
+
 #### `install`
 Installs or re-installs a worker node instance.
 
