@@ -129,3 +129,41 @@ grep -Fq 'DNS:alternate.example.org' <<<"$san"
     APP_NAME=edge1
     install_node_script
 )
+
+# The certificate and the exporter must agree on mixed IPv6 notation.
+rm -rf "$APP_DIR" "$DATA_DIR"
+run_join 2001:db8:0:0:0:0:192.0.2.1 >"$work/log"
+openssl x509 -in "$SSL_CERT_FILE" -noout -ext subjectAltName | grep -Fq 'IP Address:2001:DB8:0:0:0:0:C000:201'
+
+# A bad address must not leave files that block a corrected retry.
+rm -rf "$APP_DIR" "$DATA_DIR"
+for bad in bad..example.org 999.1.1.1 'a b'; do
+    if (run_join "$bad") >/dev/null 2>&1; then exit 1; fi
+    [[ ! -e "$APP_DIR" && ! -e "$DATA_DIR" ]]
+done
+
+# Without a terminal the service is installed by default, and its startup is checked.
+join_default_service() (
+    unset INSTALL_SERVICE_CHOICE
+    install_service_command() { set_service_paths; echo service-installed; }
+    systemctl() { [[ "$service_active" == true ]]; }
+    ENROLLING=true pg_node_main install --enroll node.example.org --self-signed --service-port 63001 --use-rest --san-entries DNS:node.example.org <<EOF
+https://panel.example.org/api/node-enrollments/abc
+test-secret
+test-status
+EOF
+)
+rm -f "$work/submitted"
+if service_active=false join_default_service >"$work/log" 2>&1; then exit 1; fi
+grep -q service-installed "$work/log"
+grep -q 'Node startup failed' "$work/log"
+[[ ! -e "$work/submitted" ]]
+
+# The early refusal must look at the selected instance, not the default one.
+mkdir -p "$work/opt/pg-node" "$work/early"
+sed -e "s|/opt/|$work/opt/|g" -e "s|/var/lib/|$work/var/|g" \
+    -e "s|/usr/local/lib/pasarguard-scripts/lib|$work/nolib|g" pg-node.sh >"$work/early/pg-node.sh"
+early_run() { (unset APP_DIR DATA_DIR; curl() { return 1; }; export -f curl; bash "$work/early/pg-node.sh" "$@" 2>&1 || true); }
+early_run install --enroll node.example.org | grep -q 'Existing installation'
+early_run --name edge2 install --enroll node.example.org | grep -q 'Could not load'
+early_run --name=edge2 install --enroll node.example.org | grep -q 'Could not load'

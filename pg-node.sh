@@ -59,8 +59,16 @@ bootstrap_pg_node_shared_libs() {
 # refresh fails (e.g. no network) any existing copy is kept and the presence
 # check below still guards against a genuinely missing library.
 if [[ "$running_from_checkout" == false && " $* " != *" connection-string "* ]]; then
-    # Refuse the default instance before touching even the shared libraries.
-    if [[ "$ENROLLING" == true && ( -e "${APP_DIR:-/opt/pg-node}" || -e "${DATA_DIR:-/var/lib/pg-node}/certs/ssl_key.pem" ) ]]; then
+    # Refuse an existing instance before touching even the shared libraries.
+    # --name is parsed and validated further down, so look it up here.
+    early_name=pg-node
+    early_previous=""
+    for early_arg in "$@"; do
+        if [[ "$early_previous" == --name ]]; then early_name=$early_arg; fi
+        if [[ "$early_arg" == --name=* ]]; then early_name=${early_arg#*=}; fi
+        early_previous=$early_arg
+    done
+    if [[ "$ENROLLING" == true && ( -e "${APP_DIR:-/opt/$early_name}" || -e "${DATA_DIR:-/var/lib/$early_name}/certs/ssl_key.pem" ) ]]; then
         echo "Existing installation detected. Use connection-string instead." >&2
         exit 1
     fi
@@ -540,7 +548,12 @@ gen_self_signed_cert() {
         san_entries+=("IP:$NODE_IP_V6")
     fi
     if [[ -n "${JOIN_ADDRESS:-}" ]]; then
-        san_entries+=("$(normalize_san_entry "$JOIN_ADDRESS")")
+        # install_command validated the address: only IPv6 has colons, and a DNS name has a letter.
+        if [[ "$JOIN_ADDRESS" == *:* || "$JOIN_ADDRESS" =~ ^[0-9.]+$ ]]; then
+            san_entries+=("IP:$JOIN_ADDRESS")
+        else
+            san_entries+=("DNS:$JOIN_ADDRESS")
+        fi
     fi
     colorized_echo cyan "================================"
     colorized_echo cyan "Current SAN (Subject Alternative Name) entries:"
@@ -1432,6 +1445,14 @@ install_command() {
     if [[ -n "${JOIN_ADDRESS:-}" ]] && ! command -v python3 >/dev/null; then
         install_package python3
     fi
+    # Apply the exporter's own address rules before creating any installation files.
+    if [[ -n "${JOIN_ADDRESS:-}" ]] && ! node_connection_string "$JOIN_ADDRESS" grpc 62050 62051 >/dev/null <<EOF
+00000000-0000-0000-0000-000000000000
+$(printf '%064d' 0)
+EOF
+    then
+        return 1
+    fi
     if ! command -v jq >/dev/null 2>&1; then
         install_package jq
     fi
@@ -1472,12 +1493,13 @@ install_command() {
     local install_service_choice=""
     if [ -n "${INSTALL_SERVICE_CHOICE:-}" ]; then
         install_service_choice="$INSTALL_SERVICE_CHOICE"
-    elif [ "$AUTO_CONFIRM" = true ]; then
+    elif [ "$AUTO_CONFIRM" = true ] || [[ -n "${JOIN_ADDRESS:-}" && ! -t 0 ]]; then
         install_service_choice="y"
     else
         read -p "Do you want to install and start the systemd service for $APP_NAME? (Y/n): " install_service_choice
     fi
-    if [[ -z "$install_service_choice" || "$install_service_choice" =~ ^[Yy]$ ]]; then
+    install_service_choice=${install_service_choice:-y}
+    if [[ "$install_service_choice" =~ ^[Yy]$ ]]; then
         install_service_command
     else
         colorized_echo yellow "Skipped installing systemd service for $APP_NAME."
