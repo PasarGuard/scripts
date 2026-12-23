@@ -1,8 +1,15 @@
 #!/usr/bin/env bash
 set -eu
 cd "$(dirname "$0")/.."
+repo=$PWD
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+# Relocate the installed CLI and helpers so tests can use the real copy logic.
+mkdir -p "$work/bin"
+sed -e "s|/usr/local/bin/|$work/bin/|g" \
+    -e "s|/usr/local/lib/pasarguard-scripts/lib|$work/lib|g" pg-node.sh >"$work/pg-node.sh"
 curl() { return 1; }
-PG_NODE_SOURCE_ONLY=true source ./pg-node.sh
+PG_NODE_SCRIPT_DIR=$repo PG_NODE_SOURCE_ONLY=true source "$work/pg-node.sh"
 while read -r address proto maintenance expected; do
     actual=$(node_connection_string "$address" "$proto" 62050 "$maintenance" <<EOF
 00010203-0405-0607-0809-0a0b0c0d0e0f
@@ -12,8 +19,6 @@ EOF
     [[ "$actual" == "$expected" ]]
 done < <(python3 -c 'import json
 for row in json.load(open("tests/node-connections.json")): print(*row)')
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
 ENV_FILE="$work/.env"
 SSL_CERT_FILE="$work/cert"
 SSL_KEY_FILE="$work/key"
@@ -37,6 +42,7 @@ curl() { cat >/dev/null; printf 'registered\n200'; }
 
 # Exercise the installer dispatch in a temporary instance without host side effects.
 APP_DIR=$work/node
+APP_NAME=edge1
 DATA_DIR=$work/data
 ENV_FILE=$APP_DIR/.env
 COMPOSE_FILE=$APP_DIR/docker-compose.yml
@@ -50,12 +56,14 @@ install_package() { :; }
 install_docker() { :; }
 ensure_docker_compose() { :; }
 install_yq() { :; }
-detect_compose() { :; }
+detect_compose() { COMPOSE='docker compose'; }
 validate_node_version() { return 0; }
-install_node_script() { :; }
 install_completion() { :; }
 up_node() { :; }
-docker() { echo running; }
+docker() {
+    [[ "$*" == "compose -f $COMPOSE_FILE -p edge1 ps -q --status running node" ]] || return 1
+    if [[ "${node_running:-true}" == true ]]; then echo container-id; fi
+}
 show_node_logs() { :; }
 install_service_command() { exit 1; }
 install_node() {
@@ -64,6 +72,12 @@ install_node() {
     printf 'API_KEY= 00010203-0405-0607-0809-0a0b0c0d0e0f\nSERVICE_PORT= %s\nSERVICE_PROTOCOL= "rest"\n' "$INSTALL_SERVICE_PORT" >"$ENV_FILE"
 }
 curl() {
+    if [[ "$*" == *github.com/PasarGuard/scripts/raw/* ]]; then
+        local url=${@: -3:1} file=${@: -1}
+        [[ "$url" == "https://github.com/PasarGuard/scripts/raw/$ENROLLMENT_SCRIPTS_REF/lib/"* ]] || return 1
+        cp "$repo/lib/${url##*/}" "$file"
+        return
+    fi
     local auth
     IFS= read -r auth <&3
     [[ "$*" != *"test-secret"* && "$*" == *"--proto =https"* ]] || exit 1
@@ -76,20 +90,42 @@ curl() {
     printf 'registered\n200'
 }
 run_join() {
-    pg_node_main install --enroll node.example.org --self-signed --service-port 63001 --use-rest --no-install-service --san-entries DNS:node.example.org <<EOF
+    ENROLLING=true pg_node_main install --enroll "$1" --self-signed --service-port 63001 --use-rest --no-install-service "${@:2}" <<EOF
 https://panel.example.org/api/node-enrollments/abc
 test-secret
 test-status
 EOF
 }
-if (docker() { echo restarting; }; run_join) >"$work/log" 2>&1; then exit 1; fi
+if (node_running=false run_join node.example.org) >"$work/log" 2>&1; then exit 1; fi
+grep -q 'Node startup failed' "$work/log"
 [[ ! -e "$work/submitted" ]]
-rm -rf "$APP_DIR" "$DATA_DIR"
-run_join >"$work/log"
+rm -rf "$APP_DIR" "$DATA_DIR" "$work/lib" "$work/bin/edge1"
+run_join node.example.org >"$work/log"
 grep -q 'Registration received' "$work/log"
 grep -q '^pasarguard://' "$work/submitted"
-! grep -Eq 'test-secret|pasarguard://|00010203-' "$work/log"
-openssl x509 -in "$SSL_CERT_FILE" -noout -checkhost node.example.org |grep -q 'does match'
+if grep -Eq 'test-secret|pasarguard://|00010203-' "$work/log"; then exit 1; fi
+openssl x509 -in "$SSL_CERT_FILE" -noout -ext subjectAltName | grep -Fq 'DNS:node.example.org'
+installed_export=$(
+    id() { echo 0; }
+    systemctl() { return 1; }
+    export -f id systemctl
+    APP_DIR=$APP_DIR DATA_DIR=$DATA_DIR "$work/bin/edge1" connection-string node.example.org
+)
+[[ "$installed_export" == "$(<"$work/submitted")" ]]
 before=$(sha256sum "$SSL_KEY_FILE")
-if (run_join) >/dev/null 2>&1; then exit 1; fi
+if (run_join node.example.org) >/dev/null 2>&1; then exit 1; fi
 [[ "$(sha256sum "$SSL_KEY_FILE")" == "$before" ]]
+
+rm -rf "$APP_DIR" "$DATA_DIR"
+run_join 2001:db8::1 --san-entries alternate.example.org >"$work/log"
+san=$(openssl x509 -in "$SSL_CERT_FILE" -noout -ext subjectAltName)
+grep -Fq 'IP Address:2001:DB8:0:0:0:0:0:1' <<<"$san"
+grep -Fq 'DNS:alternate.example.org' <<<"$san"
+
+# Source the installed copy and exercise the real enrollment self-copy guard.
+(
+    set -- install --enroll node.example.org
+    APP_DIR=$work/fresh-app DATA_DIR=$work/fresh-data PG_NODE_SOURCE_ONLY=true source "$work/bin/edge1"
+    APP_NAME=edge1
+    install_node_script
+)

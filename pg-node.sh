@@ -284,14 +284,15 @@ install_node_script() {
     print_script_execution_header "pg-node" "$SCRIPT_COMMIT_SHA" "install"
     colorized_echo blue "Installing node script"
     TARGET_PATH="/usr/local/bin/$APP_NAME"
-    TEMP_FILE=$(create_temp_file "pg-node-script" ".sh")
-    
+
     if [[ "$ENROLLING" == true ]]; then
         # The panel command already checked this exact file.
-        install -m 755 "${BASH_SOURCE[0]}" "$TARGET_PATH"
-        rm -f "$TEMP_FILE"
+        if [[ ! "${BASH_SOURCE[0]}" -ef "$TARGET_PATH" ]]; then
+            install -m 755 "${BASH_SOURCE[0]}" "$TARGET_PATH" || return 1
+        fi
         return
     fi
+    TEMP_FILE=$(create_temp_file "pg-node-script" ".sh")
     # Download script to temp file first
     colorized_echo cyan "  Downloading script from GitHub..."
     if ! github_download_file "$(github_raw_url "$FETCH_REPO" "pg-node.sh")" "$TEMP_FILE"; then
@@ -537,6 +538,9 @@ gen_self_signed_cert() {
     # Add IPv6 if it exists
     if [ -n "$NODE_IP_V6" ]; then
         san_entries+=("IP:$NODE_IP_V6")
+    fi
+    if [[ -n "${JOIN_ADDRESS:-}" ]]; then
+        san_entries+=("$(normalize_san_entry "$JOIN_ADDRESS")")
     fi
     colorized_echo cyan "================================"
     colorized_echo cyan "Current SAN (Subject Alternative Name) entries:"
@@ -1399,6 +1403,10 @@ install_command() {
         esac
     done
     if [[ -n "${JOIN_ADDRESS:-}" ]]; then
+        if [[ ! "$JOIN_ADDRESS" =~ ^[a-zA-Z0-9.:-]+$ ]]; then
+            echo "Invalid panel-facing node address." >&2
+            return 1
+        fi
         if [[ -e "$ENV_FILE" || -e "$COMPOSE_FILE" || -e "$SSL_KEY_FILE" ]] || is_node_installed; then
             echo "Existing installation detected. Use connection-string instead." >&2
             return 1
@@ -1449,6 +1457,11 @@ install_command() {
     if [ "$node_version" == "dev" ]; then
         print_dev_image_note
     fi
+    # Checkout runs did not persist the pinned libraries during startup.
+    if [[ -n "${JOIN_ADDRESS:-}" && "$running_from_checkout" == true ]] && ! bootstrap_pg_node_shared_libs; then
+        echo "Could not install the required installer libraries." >&2
+        return 1
+    fi
     report_join_progress 2
     install_node "$node_version"
     install_node_script
@@ -1470,7 +1483,9 @@ install_command() {
         colorized_echo yellow "Skipped installing systemd service for $APP_NAME."
     fi
     if [[ -n "${JOIN_ADDRESS:-}" ]]; then
-        if [[ "$(docker inspect --format '{{.State.Status}}' node)" != running ]] ||
+        local running_node
+        if ! running_node=$($COMPOSE -f "$COMPOSE_FILE" -p "$APP_NAME" ps -q --status running node) ||
+            [[ -z "$running_node" ]] ||
             { [[ "$install_service_choice" =~ ^[Yy]$ ]] && ! systemctl is-active --quiet "$SERVICE_NAME"; }; then
             echo "Node startup failed. Check the container and maintenance service logs." >&2
             return 1
