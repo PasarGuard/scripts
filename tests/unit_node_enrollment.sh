@@ -211,6 +211,9 @@ if service_active=false join_default_service >"$work/log" 2>&1; then exit 1; fi
 grep -q service-installed "$work/log"
 grep -q 'Node startup failed' "$work/log"
 [[ ! -e "$work/submitted" ]]
+# The service exists now, so its files stay even though no container was found.
+[[ -e "$ENV_FILE" && -e "$SSL_KEY_FILE" ]]
+rm -rf "$APP_DIR" "$DATA_DIR"
 
 # The early refusal must look at the selected instance, not the default one.
 mkdir -p "$work/opt/pg-node" "$work/early"

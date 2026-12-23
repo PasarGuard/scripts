@@ -1311,13 +1311,14 @@ begin_enrollment_files() {
     # Set only when this run creates the CLI, so cleanup keeps an existing one.
     enrollment_cli=""
     [[ -e "/usr/local/bin/$APP_NAME" ]] || enrollment_cli="/usr/local/bin/$APP_NAME"
+    enrollment_started=""
     trap recover_failed_enrollment EXIT
 }
 
-# A failed start may leave containers that use the files, so keep the files then.
+# Once started, or if a failed start left containers, the node and its service use the files.
 recover_failed_enrollment() {
-    local containers=""
-    if [[ -e "$COMPOSE_FILE" ]]; then
+    local containers="$enrollment_started"
+    if [[ -z "$containers" && -e "$COMPOSE_FILE" ]]; then
         containers=$($COMPOSE -f "$COMPOSE_FILE" -p "$APP_NAME" ps -aq 2>/dev/null) || containers=unknown
     fi
     if [[ -n "$containers" ]]; then
@@ -1541,6 +1542,7 @@ EOF
     install_completion
     report_join_progress 3
     up_node
+    enrollment_started=yes
     show_node_logs
     local install_service_choice=""
     if [ -n "${INSTALL_SERVICE_CHOICE:-}" ]; then
