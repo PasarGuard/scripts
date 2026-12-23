@@ -43,6 +43,7 @@ curl() { cat >/dev/null; printf 'registered\n200'; }
 # Exercise the installer dispatch in a temporary instance without host side effects.
 APP_DIR=$work/node
 APP_NAME=edge1
+ENROLL_LOCK_DIR=$work
 DATA_DIR=$work/data
 ENV_FILE=$APP_DIR/.env
 COMPOSE_FILE=$APP_DIR/docker-compose.yml
@@ -100,7 +101,7 @@ if (node_running=false run_join node.example.org) >"$work/log" 2>&1; then exit 1
 grep -q 'Node startup failed' "$work/log"
 [[ ! -e "$work/submitted" ]]
 rm -rf "$APP_DIR" "$DATA_DIR" "$work/lib" "$work/bin/edge1"
-run_join node.example.org >"$work/log"
+(run_join node.example.org) >"$work/log" 2>&1
 grep -q 'Registration received' "$work/log"
 grep -q '^pasarguard://' "$work/submitted"
 if grep -Eq 'test-secret|pasarguard://|00010203-' "$work/log"; then exit 1; fi
@@ -117,7 +118,7 @@ if (run_join node.example.org) >/dev/null 2>&1; then exit 1; fi
 [[ "$(sha256sum "$SSL_KEY_FILE")" == "$before" ]]
 
 rm -rf "$APP_DIR" "$DATA_DIR"
-run_join 2001:db8::1 --san-entries alternate.example.org >"$work/log"
+(run_join 2001:db8::1 --san-entries alternate.example.org) >"$work/log" 2>&1
 san=$(openssl x509 -in "$SSL_CERT_FILE" -noout -ext subjectAltName)
 grep -Fq 'IP Address:2001:DB8:0:0:0:0:0:1' <<<"$san"
 grep -Fq 'DNS:alternate.example.org' <<<"$san"
@@ -132,7 +133,7 @@ grep -Fq 'DNS:alternate.example.org' <<<"$san"
 
 # The certificate and the exporter must agree on mixed IPv6 notation.
 rm -rf "$APP_DIR" "$DATA_DIR"
-run_join 2001:db8:0:0:0:0:192.0.2.1 >"$work/log"
+(run_join 2001:db8:0:0:0:0:192.0.2.1) >"$work/log" 2>&1
 openssl x509 -in "$SSL_CERT_FILE" -noout -ext subjectAltName | grep -Fq 'IP Address:2001:DB8:0:0:0:0:C000:201'
 
 # A bad address must not leave files that block a corrected retry.
@@ -141,6 +142,33 @@ for bad in bad..example.org 999.1.1.1 'a b'; do
     if (run_join "$bad") >/dev/null 2>&1; then exit 1; fi
     [[ ! -e "$APP_DIR" && ! -e "$DATA_DIR" ]]
 done
+
+# A key the connection string cannot carry is refused before any file is created.
+if (run_join node.example.org --api-key 00010203-0405-0607-0809-0A0B0C0D0E0F) >"$work/log" 2>&1; then exit 1; fi
+grep -q 'canonical lowercase UUID' "$work/log"
+[[ ! -e "$APP_DIR" && ! -e "$DATA_DIR" ]]
+
+# A name longer than a certificate CN still installs, with the full name in the SAN.
+long=$(printf 'a%.0s' {1..60}).example.org
+(run_join "$long") >"$work/log" 2>&1
+openssl x509 -in "$SSL_CERT_FILE" -noout -ext subjectAltName | grep -Fq "DNS:$long"
+rm -rf "$APP_DIR" "$DATA_DIR"
+
+# An interrupted installation removes its files, and a retry works.
+if (eval "real_$(declare -f install_node)"; install_node() { real_install_node "$@"; exit 1; }; run_join node.example.org) >"$work/log" 2>&1; then exit 1; fi
+grep -q 'did not finish' "$work/log"
+[[ ! -e "$APP_DIR" && ! -e "$DATA_DIR" ]]
+(run_join node.example.org) >"$work/log" 2>&1
+rm -rf "$APP_DIR" "$DATA_DIR"
+
+# A second enrollment of the same instance neither starts nor removes the files of the first.
+(
+    exec 8>"$work/pg-node-enroll-edge1.lock"
+    flock -n 8
+    if (run_join node.example.org) >"$work/log" 2>&1; then exit 1; fi
+)
+grep -q 'Another enrollment' "$work/log"
+if grep -q 'did not finish' "$work/log"; then exit 1; fi
 
 # Without a terminal the service is installed by default, and its startup is checked.
 join_default_service() (

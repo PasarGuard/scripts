@@ -492,6 +492,7 @@ openssl_supports_addext() {
 }
 
 # Generate an EC self-signed certificate using openssl -addext.
+# A CN holds at most 64 characters. Clients check the SAN, which keeps the full name.
 generate_self_signed_cert_with_addext() {
     local san_string="$1"
 
@@ -499,7 +500,7 @@ generate_self_signed_cert_with_addext() {
         -pkeyopt ec_paramgen_curve:P-256 \
         -keyout "$SSL_KEY_FILE" \
         -out "$SSL_CERT_FILE" -days 3650 -nodes \
-        -subj "/CN=$NODE_IP" \
+        -subj "/CN=${NODE_IP:0:64}" \
         -addext "subjectAltName = $san_string" >/dev/null 2>&1
 }
 
@@ -517,7 +518,7 @@ generate_self_signed_cert_with_config() {
         echo "prompt = no"
         echo ""
         echo "[req_distinguished_name]"
-        echo "CN = $NODE_IP"
+        echo "CN = ${NODE_IP:0:64}"
         echo ""
         echo "[v3_req]"
         echo "subjectAltName = $san_string"
@@ -834,7 +835,7 @@ install_node() {
     fi
     if [ -n "${INSTALL_API_KEY:-}" ]; then
         API_KEY="$INSTALL_API_KEY"
-    elif [ "$AUTO_CONFIRM" = true ]; then
+    elif [ "$AUTO_CONFIRM" = true ] || [[ -n "${JOIN_ADDRESS:-}" ]]; then
         API_KEY=""
     else
         read -p "Enter your API Key (must be a valid UUID (any version), leave blank to auto-generate): " -r API_KEY
@@ -1286,6 +1287,39 @@ join_request() {
         --url "$JOIN_URL/$path" 3<<<"Authorization: Bearer $secret"
 }
 
+enrollment_target_exists() {
+    [[ -e "$ENV_FILE" || -e "$COMPOSE_FILE" || -e "$SSL_KEY_FILE" ]] || is_node_installed
+}
+
+# Reserve this instance while its files are created, so two enrollments cannot mix credentials.
+begin_enrollment_files() {
+    local lock_dir="${ENROLL_LOCK_DIR:-/run}"
+    if command -v flock >/dev/null && [[ -w "$lock_dir" ]]; then
+        exec 9>"$lock_dir/pg-node-enroll-$APP_NAME.lock"
+        if ! flock -n 9; then
+            echo "Another enrollment of $APP_NAME is running." >&2
+            return 1
+        fi
+    fi
+    if enrollment_target_exists; then
+        echo "Existing installation detected. Use connection-string instead." >&2
+        return 1
+    fi
+    trap remove_partial_enrollment EXIT
+}
+
+end_enrollment_files() {
+    trap - EXIT
+    exec 9>&-
+}
+
+# Nothing was started yet, and these files did not exist before this run.
+remove_partial_enrollment() {
+    echo "Installation did not finish. Its files were removed, so you can run the command again." >&2
+    rm -f "$ENV_FILE" "$COMPOSE_FILE" "$SSL_KEY_FILE" "$SSL_CERT_FILE"
+    rmdir "$DATA_DIR/certs" "$DATA_DIR" "$APP_DIR" 2>/dev/null || true
+}
+
 report_join_progress() {
     [[ -n "${JOIN_URL:-}" ]] || return 0
     (join_request progress "$JOIN_STATUS" 3 <<<"$1" >/dev/null 2>&1 || true) &
@@ -1420,7 +1454,7 @@ install_command() {
             echo "Invalid panel-facing node address." >&2
             return 1
         fi
-        if [[ -e "$ENV_FILE" || -e "$COMPOSE_FILE" || -e "$SSL_KEY_FILE" ]] || is_node_installed; then
+        if enrollment_target_exists; then
             echo "Existing installation detected. Use connection-string instead." >&2
             return 1
         fi
@@ -1445,9 +1479,9 @@ install_command() {
     if [[ -n "${JOIN_ADDRESS:-}" ]] && ! command -v python3 >/dev/null; then
         install_package python3
     fi
-    # Apply the exporter's own address rules before creating any installation files.
+    # Apply the exporter's own address and key rules before creating any installation files.
     if [[ -n "${JOIN_ADDRESS:-}" ]] && ! node_connection_string "$JOIN_ADDRESS" grpc 62050 62051 >/dev/null <<EOF
-00000000-0000-0000-0000-000000000000
+${INSTALL_API_KEY:-00000000-0000-0000-0000-000000000000}
 $(printf '%064d' 0)
 EOF
     then
@@ -1484,7 +1518,13 @@ EOF
         return 1
     fi
     report_join_progress 2
+    if [[ -n "${JOIN_ADDRESS:-}" ]]; then
+        begin_enrollment_files || return 1
+    fi
     install_node "$node_version"
+    if [[ -n "${JOIN_ADDRESS:-}" ]]; then
+        end_enrollment_files
+    fi
     install_node_script
     install_completion
     report_join_progress 3
