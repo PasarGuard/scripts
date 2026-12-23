@@ -44,6 +44,7 @@ curl() { cat >/dev/null; printf 'registered\n200'; }
 APP_DIR=$work/node
 APP_NAME=edge1
 ENROLL_LOCK_DIR=$work
+ENROLL_LOCK_WAIT=0
 DATA_DIR=$work/data
 ENV_FILE=$APP_DIR/.env
 COMPOSE_FILE=$APP_DIR/docker-compose.yml
@@ -62,6 +63,7 @@ validate_node_version() { return 0; }
 install_completion() { :; }
 up_node() { :; }
 docker() {
+    if [[ "$*" == "compose -f $COMPOSE_FILE -p edge1 ps -aq" ]]; then echo "${leftover:-}"; return; fi
     [[ "$*" == "compose -f $COMPOSE_FILE -p edge1 ps -q --status running node" ]] || return 1
     if [[ "${node_running:-true}" == true ]]; then echo container-id; fi
 }
@@ -163,12 +165,35 @@ rm -rf "$APP_DIR" "$DATA_DIR"
 
 # A second enrollment of the same instance neither starts nor removes the files of the first.
 (
-    exec 8>"$work/pg-node-enroll-edge1.lock"
+    exec 8>"$work/pg-node-enroll.lock"
     flock -n 8
     if (run_join node.example.org) >"$work/log" 2>&1; then exit 1; fi
 )
 grep -q 'Another enrollment' "$work/log"
 if grep -q 'did not finish' "$work/log"; then exit 1; fi
+
+# Without flock nothing is created.
+if (command() { [[ "$*" != "-v flock" ]] && builtin command "$@"; }; run_join node.example.org) >"$work/log" 2>&1; then exit 1; fi
+grep -q 'needs flock' "$work/log"
+[[ ! -e "$APP_DIR" && ! -e "$DATA_DIR" ]]
+
+# A certificate that was there before is refused and kept.
+mkdir -p "${SSL_CERT_FILE%/*}"
+echo existing >"$SSL_CERT_FILE"
+if (run_join node.example.org) >"$work/log" 2>&1; then exit 1; fi
+grep -q 'Existing installation' "$work/log"
+[[ "$(<"$SSL_CERT_FILE")" == existing ]]
+rm -f "$SSL_CERT_FILE"
+
+# A failed image download can be retried; a partly started node keeps its files.
+rm -rf "$APP_DIR" "$DATA_DIR" "$work/bin/edge1"
+if (up_node() { : >"$COMPOSE_FILE"; exit 1; }; run_join node.example.org) >"$work/log" 2>&1; then exit 1; fi
+grep -q 'run the command again' "$work/log"
+[[ ! -e "$APP_DIR" && ! -e "$DATA_DIR" && ! -e "$work/bin/edge1" ]]
+if (leftover=id; up_node() { : >"$COMPOSE_FILE"; exit 1; }; run_join node.example.org) >"$work/log" 2>&1; then exit 1; fi
+grep -q 'edge1 connection-string node.example.org' "$work/log"
+[[ -e "$ENV_FILE" && -e "$SSL_KEY_FILE" ]]
+rm -rf "$APP_DIR" "$DATA_DIR" "$work/bin/edge1"
 
 # Without a terminal the service is installed by default, and its startup is checked.
 join_default_service() (

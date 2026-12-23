@@ -68,7 +68,7 @@ if [[ "$running_from_checkout" == false && " $* " != *" connection-string "* ]];
         if [[ "$early_arg" == --name=* ]]; then early_name=${early_arg#*=}; fi
         early_previous=$early_arg
     done
-    if [[ "$ENROLLING" == true && ( -e "${APP_DIR:-/opt/$early_name}" || -e "${DATA_DIR:-/var/lib/$early_name}/certs/ssl_key.pem" ) ]]; then
+    if [[ "$ENROLLING" == true && ( -e "${APP_DIR:-/opt/$early_name}" || -e "${DATA_DIR:-/var/lib/$early_name}/certs/ssl_key.pem" || -e "${DATA_DIR:-/var/lib/$early_name}/certs/ssl_cert.pem" ) ]]; then
         echo "Existing installation detected. Use connection-string instead." >&2
         exit 1
     fi
@@ -1288,35 +1288,46 @@ join_request() {
 }
 
 enrollment_target_exists() {
-    [[ -e "$ENV_FILE" || -e "$COMPOSE_FILE" || -e "$SSL_KEY_FILE" ]] || is_node_installed
+    [[ -e "$ENV_FILE" || -e "$COMPOSE_FILE" || -e "$SSL_KEY_FILE" || -e "$SSL_CERT_FILE" ]] || is_node_installed
 }
 
-# Reserve this instance while its files are created, so two enrollments cannot mix credentials.
+# Create files under one host-wide lock: instances can share a data directory, and cleanup
+# must never remove files of another run.
 begin_enrollment_files() {
     local lock_dir="${ENROLL_LOCK_DIR:-/run}"
-    if command -v flock >/dev/null && [[ -w "$lock_dir" ]]; then
-        exec 9>"$lock_dir/pg-node-enroll-$APP_NAME.lock"
-        if ! flock -n 9; then
-            echo "Another enrollment of $APP_NAME is running." >&2
-            return 1
-        fi
+    if ! command -v flock >/dev/null || [[ ! -w "$lock_dir" ]]; then
+        echo "Enrollment needs flock (util-linux) and a writable $lock_dir." >&2
+        return 1
+    fi
+    exec 9>"$lock_dir/pg-node-enroll.lock"
+    if ! flock -w "${ENROLL_LOCK_WAIT:-30}" 9; then
+        echo "Another enrollment is running on this server. Try again when it is done." >&2
+        return 1
     fi
     if enrollment_target_exists; then
         echo "Existing installation detected. Use connection-string instead." >&2
         return 1
     fi
-    trap remove_partial_enrollment EXIT
+    # Set only when this run creates the CLI, so cleanup keeps an existing one.
+    enrollment_cli=""
+    [[ -e "/usr/local/bin/$APP_NAME" ]] || enrollment_cli="/usr/local/bin/$APP_NAME"
+    trap recover_failed_enrollment EXIT
 }
 
-end_enrollment_files() {
-    trap - EXIT
-    exec 9>&-
-}
-
-# Nothing was started yet, and these files did not exist before this run.
-remove_partial_enrollment() {
+# A failed start may leave containers that use the files, so keep the files then.
+recover_failed_enrollment() {
+    local containers=""
+    if [[ -e "$COMPOSE_FILE" ]]; then
+        containers=$($COMPOSE -f "$COMPOSE_FILE" -p "$APP_NAME" ps -aq 2>/dev/null) || containers=unknown
+    fi
+    if [[ -n "$containers" ]]; then
+        echo "The node is installed on this server but not registered in the panel. Fix the problem above, then run:" >&2
+        echo "  $APP_NAME connection-string $JOIN_ADDRESS" >&2
+        return
+    fi
     echo "Installation did not finish. Its files were removed, so you can run the command again." >&2
     rm -f "$ENV_FILE" "$COMPOSE_FILE" "$SSL_KEY_FILE" "$SSL_CERT_FILE"
+    if [[ -n "$enrollment_cli" ]]; then rm -f "$enrollment_cli"; fi
     rmdir "$DATA_DIR/certs" "$DATA_DIR" "$APP_DIR" 2>/dev/null || true
 }
 
@@ -1523,7 +1534,8 @@ EOF
     fi
     install_node "$node_version"
     if [[ -n "${JOIN_ADDRESS:-}" ]]; then
-        end_enrollment_files
+        # The files now exist, so every other run refuses this instance without the lock.
+        exec 9>&-
     fi
     install_node_script
     install_completion
@@ -1552,6 +1564,7 @@ EOF
             echo "Node startup failed. Check the container and maintenance service logs." >&2
             return 1
         fi
+        trap - EXIT
         colorized_echo green "✓ Node installation completed for version: $node_version"
         finish_join
         return
