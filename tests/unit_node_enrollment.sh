@@ -28,6 +28,9 @@ printf 'API_KEY= 00010203-0405-0607-0809-0a0b0c0d0e0f\nSERVICE_PORT= 62050\nSERV
 service_installed() { return 1; }
 exported=$(export_node_connection "$NODE_IP")
 [[ "$exported" == pasarguard://* ]]
+# A path that exists only inside the container falls back to the certificate on the host.
+echo 'SSL_CERT_FILE= /only/in/the/container/ssl_cert.pem' >>"$ENV_FILE"
+[[ "$(export_node_connection "$NODE_IP")" == "$exported" ]]
 JOIN_URL=https://example.invalid
 JOIN_SECRET=secret
 JOIN_STATUS=status

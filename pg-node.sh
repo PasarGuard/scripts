@@ -1272,11 +1272,13 @@ export_node_connection() (
     port=$(node_setting SERVICE_PORT) || return 1
     protocol=$(node_setting SERVICE_PROTOCOL) || return 1
     cert=$(node_setting SSL_CERT_FILE) || return 1
+    # With a custom DATA_DIR the .env file holds the path inside the container.
+    [[ -n "$cert" && -e "$cert" ]] || cert="$SSL_CERT_FILE"
     if service_installed; then
         api=$(node_setting API_PORT) || return 1
         api=${api:-62051}
     fi
-    pin=$(openssl x509 -in "${cert:-$SSL_CERT_FILE}" -outform DER |
+    pin=$(openssl x509 -in "$cert" -outform DER |
         openssl dgst -sha256 | awk '{print tolower($NF)}') || return 1
     node_connection_string "$host" "${protocol:-grpc}" "${port:-62050}" "$api" <<EOF
 $key
