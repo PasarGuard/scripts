@@ -54,6 +54,12 @@ bootstrap_pg_node_shared_libs() {
     return 0
 }
 
+# Tell how to register the node that is already on this server.
+refuse_existing_installation() {
+    echo "Existing installation detected. To add it to the panel, run this and paste the result into Add Node:" >&2
+    echo "  $1 connection-string $2" >&2
+}
+
 # For an installed copy, always refresh the shared libraries from the repo so an
 # outdated copy can never be sourced (the files are small). Best-effort: if the
 # refresh fails (e.g. no network) any existing copy is kept and the presence
@@ -62,14 +68,16 @@ if [[ "$running_from_checkout" == false && " $* " != *" connection-string "* ]];
     # Refuse an existing instance before touching even the shared libraries.
     # --name is parsed and validated further down, so look it up here.
     early_name=pg-node
+    early_address=""
     early_previous=""
     for early_arg in "$@"; do
         if [[ "$early_previous" == --name ]]; then early_name=$early_arg; fi
         if [[ "$early_arg" == --name=* ]]; then early_name=${early_arg#*=}; fi
+        if [[ "$early_previous" == --enroll ]]; then early_address=$early_arg; fi
         early_previous=$early_arg
     done
     if [[ "$ENROLLING" == true && ( -e "${APP_DIR:-/opt/$early_name}" || -e "${DATA_DIR:-/var/lib/$early_name}/certs/ssl_key.pem" || -e "${DATA_DIR:-/var/lib/$early_name}/certs/ssl_cert.pem" ) ]]; then
-        echo "Existing installation detected. Use connection-string instead." >&2
+        refuse_existing_installation "$early_name" "$early_address"
         exit 1
     fi
     if ! bootstrap_pg_node_shared_libs && [[ "$ENROLLING" == true ]]; then
@@ -1305,7 +1313,7 @@ begin_enrollment_files() {
         return 1
     fi
     if enrollment_target_exists; then
-        echo "Existing installation detected. Use connection-string instead." >&2
+        refuse_existing_installation "$APP_NAME" "$JOIN_ADDRESS"
         return 1
     fi
     # Set only when this run creates the CLI, so cleanup keeps an existing one.
@@ -1318,6 +1326,10 @@ begin_enrollment_files() {
 # Once started, or if a failed start left containers, the node and its service use the files.
 recover_failed_enrollment() {
     local containers="$enrollment_started"
+    # After a dropped SSH session printing fails, and the install command removes its temporary folder,
+    # where Docker Compose cannot run. Neither may stop the cleanup.
+    set +e
+    cd /
     if [[ -z "$containers" && -e "$COMPOSE_FILE" ]]; then
         containers=$($COMPOSE -f "$COMPOSE_FILE" -p "$APP_NAME" ps -aq 2>/dev/null) || containers=unknown
     fi
@@ -1326,10 +1338,10 @@ recover_failed_enrollment() {
         echo "  $APP_NAME connection-string $JOIN_ADDRESS" >&2
         return
     fi
-    echo "Installation did not finish. Its files were removed, so you can run the command again." >&2
     rm -f "$ENV_FILE" "$COMPOSE_FILE" "$SSL_KEY_FILE" "$SSL_CERT_FILE"
     if [[ -n "$enrollment_cli" ]]; then rm -f "$enrollment_cli"; fi
     rmdir "$DATA_DIR/certs" "$DATA_DIR" "$APP_DIR" 2>/dev/null || true
+    echo "Installation did not finish. Its files were removed, so you can run the command again." >&2
 }
 
 report_join_progress() {
@@ -1467,7 +1479,7 @@ install_command() {
             return 1
         fi
         if enrollment_target_exists; then
-            echo "Existing installation detected. Use connection-string instead." >&2
+            refuse_existing_installation "$APP_NAME" "$JOIN_ADDRESS"
             return 1
         fi
         NODE_IP="$JOIN_ADDRESS"

@@ -63,7 +63,12 @@ validate_node_version() { return 0; }
 install_completion() { :; }
 up_node() { :; }
 docker() {
-    if [[ "$*" == "compose -f $COMPOSE_FILE -p edge1 ps -aq" ]]; then echo "${leftover:-}"; return; fi
+    if [[ "$*" == "compose -f $COMPOSE_FILE -p edge1 ps -aq" ]]; then
+        # The real one fails when the current folder is gone.
+        /bin/pwd >/dev/null 2>&1 || return 1
+        echo "${leftover:-}"
+        return
+    fi
     [[ "$*" == "compose -f $COMPOSE_FILE -p edge1 ps -q --status running node" ]] || return 1
     if [[ "${node_running:-true}" == true ]]; then echo container-id; fi
 }
@@ -182,6 +187,7 @@ mkdir -p "${SSL_CERT_FILE%/*}"
 echo existing >"$SSL_CERT_FILE"
 if (run_join node.example.org) >"$work/log" 2>&1; then exit 1; fi
 grep -q 'Existing installation' "$work/log"
+grep -q '^  edge1 connection-string node.example.org$' "$work/log"
 [[ "$(<"$SSL_CERT_FILE")" == existing ]]
 rm -f "$SSL_CERT_FILE"
 
@@ -194,6 +200,21 @@ if (leftover=id; up_node() { : >"$COMPOSE_FILE"; exit 1; }; run_join node.exampl
 grep -q 'edge1 connection-string node.example.org' "$work/log"
 [[ -e "$ENV_FILE" && -e "$SSL_KEY_FILE" ]]
 rm -rf "$APP_DIR" "$DATA_DIR" "$work/bin/edge1"
+
+# A dropped SSH session: the install command removes the current folder and nothing can be printed.
+# errexit is ignored inside "if", so check the exit code separately.
+mkdir "$work/gone"
+set +e
+(
+    set -e
+    cd "$work/gone"
+    up_node() { : >"$COMPOSE_FILE"; rmdir "$work/gone"; exit 1; }
+    run_join node.example.org
+) >/dev/null 2>/dev/full
+status=$?
+set -e
+[[ "$status" != 0 ]]
+[[ ! -e "$APP_DIR" && ! -e "$DATA_DIR" && ! -e "$work/bin/edge1" ]]
 
 # Without a terminal the service is installed by default, and its startup is checked.
 join_default_service() (
@@ -221,5 +242,6 @@ sed -e "s|/opt/|$work/opt/|g" -e "s|/var/lib/|$work/var/|g" \
     -e "s|/usr/local/lib/pasarguard-scripts/lib|$work/nolib|g" pg-node.sh >"$work/early/pg-node.sh"
 early_run() { (unset APP_DIR DATA_DIR; curl() { return 1; }; export -f curl; bash "$work/early/pg-node.sh" "$@" 2>&1 || true); }
 early_run install --enroll node.example.org | grep -q 'Existing installation'
+early_run install --enroll node.example.org | grep -q '^  pg-node connection-string node.example.org$'
 early_run --name edge2 install --enroll node.example.org | grep -q 'Could not load'
 early_run --name=edge2 install --enroll node.example.org | grep -q 'Could not load'
