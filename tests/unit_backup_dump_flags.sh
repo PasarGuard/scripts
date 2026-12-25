@@ -81,7 +81,7 @@ run_backup_case() {
     mkdir -p "$stage"
     printf '%s\n' "$env_body" >"$APP_DIR/.env"
     : >"$FAKE_DOCKER_DIR/calls.log"
-    (FAKE_MARIADB_PROBE_OK="$probe_ok" backup_command backup "$stage") \
+    (unset MYSQL_ROOT_PASSWORD; FAKE_MARIADB_PROBE_OK="$probe_ok" backup_command backup "$stage") \
         >"$WORK_DIR/$name.out" 2>"$WORK_DIR/$name.err" || true
 }
 
@@ -90,7 +90,7 @@ echo "=== unit_backup_dump_flags.sh ==="
 # -----------------------------------------------------------------------
 # 1. Static check: every mysqldump / mariadb-dump exec site carries --single-transaction
 # -----------------------------------------------------------------------
-dump_sites="$(grep -nE 'docker exec .*("\$dump_cmd"|mariadb-dump) -u' "$ROOT_DIR/lib/pasarguard-backup.sh")"
+dump_sites="$(grep -nE 'docker exec .*("\$dump_cmd"|mysqldump|mariadb-dump) -u' "$ROOT_DIR/lib/pasarguard-backup.sh")"
 total_sites="$(printf '%s\n' "$dump_sites" | grep -c .)"
 flagged_sites="$(printf '%s\n' "$dump_sites" | grep -c -- '--single-transaction')"
 assert_true "dump flags: found at least 7 mysqldump/mariadb-dump exec sites (found $total_sites)" test "$total_sites" -ge 7
@@ -107,7 +107,7 @@ assert_true \
 # -----------------------------------------------------------------------
 # 3. Runtime check: MySQL app-user path (no root password) invokes mysqldump with --single-transaction
 # -----------------------------------------------------------------------
-run_backup_case "mysql-app" 0 'SQLALCHEMY_DATABASE_URL=mysql+pymysql://pasarguard:pw@127.0.0.1:3306/pasarguard'
+run_backup_case "mysql-app" 0 $'SQLALCHEMY_DATABASE_URL=mysql+pymysql://pasarguard:pw@127.0.0.1:3306/pasarguard\nMYSQL_ROOT_PASSWORD='
 assert_true \
     "dump flags: MySQL app-user path invokes mysqldump with --single-transaction" \
     grep -qE 'mysqldump -u pasarguard pasarguard --single-transaction' "$FAKE_DOCKER_DIR/calls.log"
