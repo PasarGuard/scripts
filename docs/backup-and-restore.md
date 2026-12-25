@@ -105,9 +105,11 @@ the same server does not protect against complete server loss.
 
 SQLite uses the online `.backup` API and validates its snapshot with
 `PRAGMA quick_check`. WAL/SHM/journal files from the running database are not the
-restore authority. MySQL/MariaDB use the matching dump utility and verify its
-completion marker. These dumps use the utility's default table locks rather than
-one transaction snapshot, so panel writes wait while the dump runs.
+restore authority. MySQL/MariaDB use the matching dump utility with `--single-transaction` and
+verify its completion marker. InnoDB tables are dumped from one consistent
+transaction snapshot without taking table locks, so panel writes continue while
+the dump runs; non-InnoDB tables are dumped without table locks and are not
+covered by that snapshot.
 PostgreSQL/TimescaleDB attempt to dump cluster globals and
 all user databases with per-database manifests; if that is unavailable, the
 script falls back to the configured database. A fallback is **not** a backup of

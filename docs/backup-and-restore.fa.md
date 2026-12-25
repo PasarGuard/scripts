@@ -111,8 +111,10 @@ BACKUP_PROXY_ENABLED=false
 SQLite با `.backup` آنلاین snapshot می‌گیرد و `quick_check` اجرا می‌شود.
 PostgreSQL/TimescaleDB در صورت دسترسی، همه دیتابیس‌های کاربری و globals را
 ذخیره می‌کنند؛ در fallback فقط دیتابیس تنظیم‌شده ذخیره می‌شود. dump برای
-MySQL/MariaDB با قفل پیش‌فرض جدول‌ها گرفته می‌شود، نه یک snapshot تراکنشی؛ پس تا
-پایان dump نوشتن پنل منتظر می‌ماند. زمان snapshot
+MySQL/MariaDB با `--single-transaction` گرفته می‌شود تا جدول‌های InnoDB از یک
+snapshot تراکنشی سازگار و بدون قفل جدول ذخیره شوند و نوشتن پنل حین بکاپ متوقف
+نشود (جدول‌های غیر InnoDB بدون قفل جدول ذخیره می‌شوند و تحت پوشش این snapshot
+نیستند). زمان snapshot
 دیتابیس‌های مختلف و کپی فایل‌ها یکسان نیست؛ هنگام تغییر schema/DDL بکاپ نگیرید.
 
 ## بازیابی روی نصب موجود
