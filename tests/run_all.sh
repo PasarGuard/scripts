@@ -13,6 +13,7 @@ SUITES=(
     "unit_lib_system.sh"
     "unit_pasarguard.sh"
     "unit_pgnode.sh"
+    "unit_node_enrollment.sh"
     "unit_pgnode_service.sh"
     "unit_restore_archive_safety.sh"
     "unit_restore_recovery.sh"

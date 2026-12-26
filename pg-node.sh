@@ -8,6 +8,10 @@ REQUIRED_SHARED_LIBS="common.sh system.sh docker.sh github.sh"
 # Running from a local checkout/bundle (libs sit next to this script) vs. an
 # installed copy (libs live under /usr/local/lib). Only the installed copy is
 # auto-refreshed below; a checkout's libs are used as-is.
+# Enrollment consumes credentials. Use the reviewed helper revision during bootstrap.
+ENROLLING=false
+if [[ " $* " == *" --enroll "* ]]; then ENROLLING=true; fi
+ENROLLMENT_SCRIPTS_REF=95845c7638dd02f59cbc88443424cf56f428c071
 running_from_checkout=true
 if [ ! -f "$SHARED_LIB_DIR/common.sh" ]; then
     SHARED_LIB_DIR="/usr/local/lib/pasarguard-scripts/lib"
@@ -19,7 +23,8 @@ fi
 # succeeds, so a partial/failed refresh never leaves a half-updated set and any
 # existing copy is preserved on failure.
 bootstrap_pg_node_shared_libs() {
-    local fetch_repo="PasarGuard/scripts"
+    local fetch_repo="PasarGuard/scripts" ref=main
+    if [[ "$ENROLLING" == true ]]; then ref=$ENROLLMENT_SCRIPTS_REF; fi
     local bootstrap_dir="/usr/local/lib/pasarguard-scripts/lib"
     local tmp_dir=""
     local shared_lib=""
@@ -27,7 +32,7 @@ bootstrap_pg_node_shared_libs() {
     tmp_dir=$(mktemp -d) || return 1
 
     for shared_lib in $REQUIRED_SHARED_LIBS; do
-        if ! curl -fsSL --connect-timeout 5 "https://github.com/${fetch_repo}/raw/main/lib/${shared_lib}" -o "$tmp_dir/$shared_lib"; then
+        if ! curl -qfsSL --proto "=https" --connect-timeout 5 "https://github.com/${fetch_repo}/raw/$ref/lib/${shared_lib}" -o "$tmp_dir/$shared_lib"; then
             rm -rf "$tmp_dir"
             return 1
         fi
@@ -49,12 +54,36 @@ bootstrap_pg_node_shared_libs() {
     return 0
 }
 
+# Tell how to register the node that is already on this server.
+refuse_existing_installation() {
+    echo "Existing installation detected. To add it to the panel, run this and paste the result into Add Node:" >&2
+    echo "  $1 connection-string $2" >&2
+}
+
 # For an installed copy, always refresh the shared libraries from the repo so an
 # outdated copy can never be sourced (the files are small). Best-effort: if the
 # refresh fails (e.g. no network) any existing copy is kept and the presence
 # check below still guards against a genuinely missing library.
-if [ "$running_from_checkout" = false ]; then
-    bootstrap_pg_node_shared_libs || true
+if [[ "$running_from_checkout" == false && " $* " != *" connection-string "* ]]; then
+    # Refuse an existing instance before touching even the shared libraries.
+    # --name is parsed and validated further down, so look it up here.
+    early_name=pg-node
+    early_address=""
+    early_previous=""
+    for early_arg in "$@"; do
+        if [[ "$early_previous" == --name ]]; then early_name=$early_arg; fi
+        if [[ "$early_arg" == --name=* ]]; then early_name=${early_arg#*=}; fi
+        if [[ "$early_previous" == --enroll ]]; then early_address=$early_arg; fi
+        early_previous=$early_arg
+    done
+    if [[ "$ENROLLING" == true && ( -e "${APP_DIR:-/opt/$early_name}" || -e "${DATA_DIR:-/var/lib/$early_name}/certs/ssl_key.pem" || -e "${DATA_DIR:-/var/lib/$early_name}/certs/ssl_cert.pem" ) ]]; then
+        refuse_existing_installation "$early_name" "$early_address"
+        exit 1
+    fi
+    if ! bootstrap_pg_node_shared_libs && [[ "$ENROLLING" == true ]]; then
+        echo "Could not load the required installer libraries." >&2
+        exit 1
+    fi
 fi
 
 for shared_lib in $REQUIRED_SHARED_LIBS; do
@@ -127,9 +156,13 @@ while [[ $# -gt 0 ]]; do
 done
 set -- "${ARGS[@]}"
 COMMAND="${1:-}"
-# Fetch IP address from ifconfig.io API
-NODE_IP_V4=$(curl -s -4 --fail --max-time 5 ifconfig.io 2>/dev/null || echo "")
-NODE_IP_V6=$(curl -s -6 --fail --max-time 5 ifconfig.io 2>/dev/null || echo "")
+# Enrollment already supplies the panel-facing SAN. Export is entirely local.
+NODE_IP_V4=""
+NODE_IP_V6=""
+if [[ "$ENROLLING" != true && "$COMMAND" != connection-string ]]; then
+    NODE_IP_V4=$(curl -s -4 --fail --max-time 5 ifconfig.io 2>/dev/null || echo "")
+    NODE_IP_V6=$(curl -s -6 --fail --max-time 5 ifconfig.io 2>/dev/null || echo "")
+fi
 NODE_IP="${NODE_IP_V4:-}"
 if [ -z "$NODE_IP" ]; then
     NODE_IP="${NODE_IP_V6:-}"
@@ -267,8 +300,15 @@ install_node_script() {
     print_script_execution_header "pg-node" "$SCRIPT_COMMIT_SHA" "install"
     colorized_echo blue "Installing node script"
     TARGET_PATH="/usr/local/bin/$APP_NAME"
+
+    if [[ "$ENROLLING" == true ]]; then
+        # The panel command already checked this exact file.
+        if [[ ! "${BASH_SOURCE[0]}" -ef "$TARGET_PATH" ]]; then
+            install -m 755 "${BASH_SOURCE[0]}" "$TARGET_PATH" || return 1
+        fi
+        return
+    fi
     TEMP_FILE=$(create_temp_file "pg-node-script" ".sh")
-    
     # Download script to temp file first
     colorized_echo cyan "  Downloading script from GitHub..."
     if ! github_download_file "$(github_raw_url "$FETCH_REPO" "pg-node.sh")" "$TEMP_FILE"; then
@@ -460,6 +500,7 @@ openssl_supports_addext() {
 }
 
 # Generate an EC self-signed certificate using openssl -addext.
+# A CN holds at most 64 characters. Clients check the SAN, which keeps the full name.
 generate_self_signed_cert_with_addext() {
     local san_string="$1"
 
@@ -467,7 +508,7 @@ generate_self_signed_cert_with_addext() {
         -pkeyopt ec_paramgen_curve:P-256 \
         -keyout "$SSL_KEY_FILE" \
         -out "$SSL_CERT_FILE" -days 3650 -nodes \
-        -subj "/CN=$NODE_IP" \
+        -subj "/CN=${NODE_IP:0:64}" \
         -addext "subjectAltName = $san_string" >/dev/null 2>&1
 }
 
@@ -485,7 +526,7 @@ generate_self_signed_cert_with_config() {
         echo "prompt = no"
         echo ""
         echo "[req_distinguished_name]"
-        echo "CN = $NODE_IP"
+        echo "CN = ${NODE_IP:0:64}"
         echo ""
         echo "[v3_req]"
         echo "subjectAltName = $san_string"
@@ -514,6 +555,14 @@ gen_self_signed_cert() {
     # Add IPv6 if it exists
     if [ -n "$NODE_IP_V6" ]; then
         san_entries+=("IP:$NODE_IP_V6")
+    fi
+    if [[ -n "${JOIN_ADDRESS:-}" ]]; then
+        # install_command validated the address: only IPv6 has colons, and a DNS name has a letter.
+        if [[ "$JOIN_ADDRESS" == *:* || "$JOIN_ADDRESS" =~ ^[0-9.]+$ ]]; then
+            san_entries+=("IP:$JOIN_ADDRESS")
+        else
+            san_entries+=("DNS:$JOIN_ADDRESS")
+        fi
     fi
     colorized_echo cyan "================================"
     colorized_echo cyan "Current SAN (Subject Alternative Name) entries:"
@@ -747,6 +796,10 @@ install_node() {
     local node_version=$1
     FILES_URL_PREFIX="https://raw.githubusercontent.com/PasarGuard/node/main"
     COMPOSE_FILES_URL_PREFIX="https://raw.githubusercontent.com/PasarGuard/scripts/main/docker-compose"
+    if [[ "$ENROLLING" == true ]]; then
+        FILES_URL_PREFIX="https://raw.githubusercontent.com/PasarGuard/node/739eab94a9343d9f0035baf7162796844109f4c4"
+        COMPOSE_FILES_URL_PREFIX="https://raw.githubusercontent.com/PasarGuard/scripts/$ENROLLMENT_SCRIPTS_REF/docker-compose"
+    fi
     colorized_echo blue "Creating directories..."
     colorized_echo cyan "  Command: mkdir -p $DATA_DIR $DATA_DIR/certs $APP_DIR"
     mkdir -p "$DATA_DIR"
@@ -790,7 +843,7 @@ install_node() {
     fi
     if [ -n "${INSTALL_API_KEY:-}" ]; then
         API_KEY="$INSTALL_API_KEY"
-    elif [ "$AUTO_CONFIRM" = true ]; then
+    elif [ "$AUTO_CONFIRM" = true ] || [[ -n "${JOIN_ADDRESS:-}" ]]; then
         API_KEY=""
     else
         read -p "Enter your API Key (must be a valid UUID (any version), leave blank to auto-generate): " -r API_KEY
@@ -872,7 +925,7 @@ install_node() {
     fi
     # Modifying .env file
     sed -i "s/^SERVICE_PORT *= *.*/SERVICE_PORT= ${SERVICE_PORT}/" "$APP_DIR/.env"
-    sed -i "s/^API_KEY *= *.*/API_KEY= ${API_KEY}/" "$APP_DIR/.env"
+    sed -i -f - "$APP_DIR/.env" <<<"s/^API_KEY *= *.*/API_KEY= ${API_KEY}/"
     if [ "$USE_REST" -eq 1 ]; then
         sed -i 's/^# \(SERVICE_PROTOCOL *=.*\)/SERVICE_PROTOCOL= "rest"/' "$APP_DIR/.env"
     else
@@ -1175,7 +1228,166 @@ print_dev_image_note() {
     colorized_echo yellow "      '$APP_NAME update' pulls the newest dev build; '$APP_NAME update --version latest' returns to the latest release."
 }
 
-# Execute node installation workflow with option parsing and setup.
+# The final 52 bytes are fixed. The remaining bytes after the flags are the host.
+# Keep secrets off argv, including when generating an export for an existing node.
+node_connection_string() {
+    python3 -I - "$@" 3<&0 <<'PY'
+import base64, ipaddress, os, re, struct, sys, uuid
+host, protocol, service, maintenance = sys.argv[1:]
+key, pin = os.fdopen(3).read().splitlines()
+try:
+    address = ipaddress.ip_address(host)
+    kind, raw = (0 if address.version == 4 else 1), address.packed
+except ValueError:
+    if host.lower() != "localhost" and not re.fullmatch(r"(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,14}", host):
+        sys.exit("Invalid panel-facing node address")
+    kind, raw = 2, host.lower().encode("ascii")
+port, api = int(service), int(maintenance)
+if (not 1 <= port <= 65535 or not 0 <= api <= 65535 or api == port
+        or protocol not in ("rest", "grpc") or "%" in host or len(host) > 253
+        or not re.fullmatch("[a-f0-9]{64}", pin)):
+    sys.exit("Invalid node configuration")
+try:
+    identity = uuid.UUID(key)
+except ValueError:
+    sys.exit("Invalid node API key")
+if str(identity) != key:
+    sys.exit("Export requires a canonical lowercase UUID")
+flags = kind | (4 if protocol == "rest" else 0) | (8 if api == 0 else 0)
+payload = bytes([flags]) + raw + struct.pack("!HH", port, api) + identity.bytes + bytes.fromhex(pin)
+print("pasarguard://" + base64.urlsafe_b64encode(payload).decode("ascii").rstrip("="))
+PY
+}
+
+# Read only literal dotenv values. Never execute the host configuration.
+node_setting() {
+    sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$ENV_FILE" |
+        tail -1 | tr -d '"'"'"'\r' | sed 's/[[:space:]]*$//'
+}
+
+export_node_connection() (
+    set -o pipefail
+    local host="$1" key cert pin port protocol api=0
+    key=$(node_setting API_KEY) || return 1
+    port=$(node_setting SERVICE_PORT) || return 1
+    protocol=$(node_setting SERVICE_PROTOCOL) || return 1
+    cert=$(node_setting SSL_CERT_FILE) || return 1
+    # With a custom DATA_DIR the .env file holds the path inside the container.
+    [[ -n "$cert" && -e "$cert" ]] || cert="$SSL_CERT_FILE"
+    if service_installed; then
+        api=$(node_setting API_PORT) || return 1
+        api=${api:-62051}
+    fi
+    pin=$(openssl x509 -in "$cert" -outform DER |
+        openssl dgst -sha256 | awk '{print tolower($NF)}') || return 1
+    node_connection_string "$host" "${protocol:-grpc}" "${port:-62050}" "$api" <<EOF
+$key
+$pin
+EOF
+)
+
+# Both the authorization header and the body are supplied via file descriptors.
+# -q disables curlrc. Never redirect a request carrying enrollment credentials.
+join_request() {
+    local path="$1" secret="$2" seconds="$3"
+    [[ "$JOIN_URL" == https://* && -n "$secret" ]] || return 1
+    curl -qfsS --globoff --proto '=https' --connect-timeout 2 --max-time "$seconds" --max-filesize 128 \
+        --write-out '\n%{http_code}' \
+        --header @/dev/fd/3 --header 'Content-Type: text/plain' --data-binary @- \
+        --url "$JOIN_URL/$path" 3<<<"Authorization: Bearer $secret"
+}
+
+enrollment_target_exists() {
+    [[ -e "$ENV_FILE" || -e "$COMPOSE_FILE" || -e "$SSL_KEY_FILE" || -e "$SSL_CERT_FILE" ]] || is_node_installed
+}
+
+# Create files under one host-wide lock: instances can share a data directory, and cleanup
+# must never remove files of another run.
+begin_enrollment_files() {
+    local lock_dir="${ENROLL_LOCK_DIR:-/run}"
+    if ! command -v flock >/dev/null || [[ ! -w "$lock_dir" ]]; then
+        echo "Enrollment needs flock (util-linux) and a writable $lock_dir." >&2
+        return 1
+    fi
+    exec 9>"$lock_dir/pg-node-enroll.lock"
+    if ! flock -w "${ENROLL_LOCK_WAIT:-30}" 9; then
+        echo "Another enrollment is running on this server. Try again when it is done." >&2
+        return 1
+    fi
+    if enrollment_target_exists; then
+        refuse_existing_installation "$APP_NAME" "$JOIN_ADDRESS"
+        return 1
+    fi
+    # Set only when this run creates the CLI, so cleanup keeps an existing one.
+    enrollment_cli=""
+    [[ -e "/usr/local/bin/$APP_NAME" ]] || enrollment_cli="/usr/local/bin/$APP_NAME"
+    enrollment_started=""
+    trap recover_failed_enrollment EXIT
+}
+
+# Once started, or if a failed start left containers, the node and its service use the files.
+recover_failed_enrollment() {
+    local containers="$enrollment_started"
+    # After a dropped SSH session printing fails, and the install command removes its temporary folder,
+    # where Docker Compose cannot run. Neither may stop the cleanup.
+    set +e
+    cd /
+    if [[ -z "$containers" && -e "$COMPOSE_FILE" ]]; then
+        containers=$($COMPOSE -f "$COMPOSE_FILE" -p "$APP_NAME" ps -aq 2>/dev/null) || containers=unknown
+    fi
+    if [[ -n "$containers" ]]; then
+        echo "The node is installed on this server but not registered in the panel. Fix the problem above, then run:" >&2
+        echo "  $APP_NAME connection-string $JOIN_ADDRESS" >&2
+        return
+    fi
+    rm -f "$ENV_FILE" "$COMPOSE_FILE" "$SSL_KEY_FILE" "$SSL_CERT_FILE"
+    if [[ -n "$enrollment_cli" ]]; then rm -f "$enrollment_cli"; fi
+    rmdir "$DATA_DIR/certs" "$DATA_DIR" "$APP_DIR" 2>/dev/null || true
+    echo "Installation did not finish. Its files were removed, so you can run the command again." >&2
+}
+
+report_join_progress() {
+    [[ -n "${JOIN_URL:-}" ]] || return 0
+    (join_request progress "$JOIN_STATUS" 3 <<<"$1" >/dev/null 2>&1 || true) &
+}
+
+# Offer the connection string after a normal installation. The node already works, so nothing here may fail it.
+show_connection_string() {
+    local connection=""
+    if ! command -v python3 >/dev/null; then
+        (install_package python3) || true
+    fi
+    colorized_echo blue "================================"
+    if [[ "$NODE_IP" != 127.0.0.1 ]] && connection=$(export_node_connection "$NODE_IP"); then
+        colorized_echo magenta "Or, with panel v6.0.0 or newer, paste this connection string into Add Node. It contains the API Key, keep it private:"
+        printf '%s\n' "$connection"
+        colorized_echo magenta "If the panel reaches this node at another address than $NODE_IP, run: $APP_NAME connection-string ADDRESS"
+    else
+        colorized_echo magenta "Panel v6.0.0 or newer can also add this node with a connection string. To print it, run: $APP_NAME connection-string ADDRESS"
+    fi
+}
+
+finish_join() {
+    local connection result attempt
+    connection=$(export_node_connection "$JOIN_ADDRESS") || return 1
+    if [[ -n "$JOIN_URL" ]]; then
+        for attempt in 1 2; do
+            if result=$(join_request complete "$JOIN_SECRET" 8 <<<"$connection") && [[ "$result" == $'registered\n200' ]]; then
+                echo "Registration received. Check the panel for connection status."
+                return 0
+            fi
+            if [[ "$attempt" == 1 ]]; then sleep 1; fi
+        done
+        echo "Could not confirm registration. The local installation is complete."
+    fi
+    echo "In Add Node, paste this connection string. Keep it private."
+    if [[ -t 1 ]]; then
+        printf '%s\n' "$connection"
+    else
+        echo "Run $APP_NAME connection-string $JOIN_ADDRESS in a terminal to reveal it."
+    fi
+}
+
 install_command() {
     check_running_as_root
     print_script_execution_header "pg-node" "$SCRIPT_COMMIT_SHA" "install"
@@ -1245,6 +1457,14 @@ install_command() {
             INSTALL_KEY_PATH="$2"
             shift 2
             ;;
+        --enroll)
+            [[ -n "${2:-}" ]] || { echo "Missing node address" >&2; return 1; }
+            JOIN_ADDRESS="$2"
+            IFS= read -r JOIN_URL
+            IFS= read -r JOIN_SECRET
+            IFS= read -r JOIN_STATUS
+            shift 2
+            ;;
         --self-signed)
             INSTALL_SELF_SIGNED=true
             shift
@@ -1271,8 +1491,21 @@ install_command() {
             ;;
         esac
     done
+    if [[ -n "${JOIN_ADDRESS:-}" ]]; then
+        if [[ ! "$JOIN_ADDRESS" =~ ^[a-zA-Z0-9.:-]+$ ]]; then
+            echo "Invalid panel-facing node address." >&2
+            return 1
+        fi
+        if enrollment_target_exists; then
+            refuse_existing_installation "$APP_NAME" "$JOIN_ADDRESS"
+            return 1
+        fi
+        NODE_IP="$JOIN_ADDRESS"
+        report_join_progress 1
+    fi
     # Check if  node is already installed
     if is_node_installed; then
+        [[ -z "${JOIN_ADDRESS:-}" ]] || return 1
         colorized_echo red "node is already installed at $APP_DIR"
         if [ "${INSTALL_OVERRIDE:-false}" = true ] || [ "$AUTO_CONFIRM" = true ]; then
             REPLY="y"
@@ -1285,6 +1518,17 @@ install_command() {
         fi
     fi
     detect_os
+    if [[ -n "${JOIN_ADDRESS:-}" ]] && ! command -v python3 >/dev/null; then
+        install_package python3
+    fi
+    # Apply the exporter's own address and key rules before creating any installation files.
+    if [[ -n "${JOIN_ADDRESS:-}" ]] && ! node_connection_string "$JOIN_ADDRESS" grpc 62050 62051 >/dev/null <<EOF
+${INSTALL_API_KEY:-00000000-0000-0000-0000-000000000000}
+$(printf '%064d' 0)
+EOF
+    then
+        return 1
+    fi
     if ! command -v jq >/dev/null 2>&1; then
         install_package jq
     fi
@@ -1310,25 +1554,54 @@ install_command() {
     if [ "$node_version" == "dev" ]; then
         print_dev_image_note
     fi
+    # Checkout runs did not persist the pinned libraries during startup.
+    if [[ -n "${JOIN_ADDRESS:-}" && "$running_from_checkout" == true ]] && ! bootstrap_pg_node_shared_libs; then
+        echo "Could not install the required installer libraries." >&2
+        return 1
+    fi
+    report_join_progress 2
+    if [[ -n "${JOIN_ADDRESS:-}" ]]; then
+        begin_enrollment_files || return 1
+    fi
     install_node "$node_version"
-    colorized_echo green "✓ Node installation completed for version: $node_version"
+    if [[ -n "${JOIN_ADDRESS:-}" ]]; then
+        # The files now exist, so every other run refuses this instance without the lock.
+        exec 9>&-
+    fi
     install_node_script
     install_completion
+    report_join_progress 3
     up_node
+    enrollment_started=yes
     show_node_logs
     local install_service_choice=""
     if [ -n "${INSTALL_SERVICE_CHOICE:-}" ]; then
         install_service_choice="$INSTALL_SERVICE_CHOICE"
-    elif [ "$AUTO_CONFIRM" = true ]; then
+    elif [ "$AUTO_CONFIRM" = true ] || [[ -n "${JOIN_ADDRESS:-}" && ! -t 0 ]]; then
         install_service_choice="y"
     else
         read -p "Do you want to install and start the systemd service for $APP_NAME? (Y/n): " install_service_choice
     fi
-    if [[ -z "$install_service_choice" || "$install_service_choice" =~ ^[Yy]$ ]]; then
+    install_service_choice=${install_service_choice:-y}
+    if [[ "$install_service_choice" =~ ^[Yy]$ ]]; then
         install_service_command
     else
         colorized_echo yellow "Skipped installing systemd service for $APP_NAME."
     fi
+    if [[ -n "${JOIN_ADDRESS:-}" ]]; then
+        local running_node
+        if ! running_node=$($COMPOSE -f "$COMPOSE_FILE" -p "$APP_NAME" ps -q --status running node) ||
+            [[ -z "$running_node" ]] ||
+            { [[ "$install_service_choice" =~ ^[Yy]$ ]] && ! systemctl is-active --quiet "$SERVICE_NAME"; }; then
+            echo "Node startup failed. Check the container and maintenance service logs." >&2
+            return 1
+        fi
+        trap - EXIT
+        colorized_echo green "✓ Node installation completed for version: $node_version"
+        finish_join
+        return
+    fi
+    colorized_echo green "✓ Node installation completed for version: $node_version"
     colorized_echo blue "================================"
     colorized_echo magenta " node is set up with the following IP: $NODE_IP and Port: $SERVICE_PORT."
     colorized_echo magenta "Please use the following Certificate in pasarguard Panel (it's located in ${DATA_DIR}/certs):"
@@ -1336,6 +1609,7 @@ install_command() {
     colorized_echo blue "================================"
     colorized_echo magenta "Next, use the API Key (UUID v4) in pasarguard Panel: "
     colorized_echo red "${API_KEY}"
+    show_connection_string
 }
 # Uninstall node containers, configuration, scripts, and optionally data directories.
 uninstall_command() {
@@ -2111,7 +2385,7 @@ _node_completions()
     local cur cmds
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
-    cmds="up down restart status logs install update uninstall install-script uninstall-script core-update geofiles renew-cert version-script script-version edit edit-env completion service-install service-uninstall service-restart service-status service-logs service-update service-start service-stop"
+    cmds="up down restart status logs install update uninstall install-script uninstall-script core-update geofiles connection-string renew-cert version-script script-version edit edit-env completion service-install service-uninstall service-restart service-status service-logs service-update service-start service-stop"
     if [ "$COMP_CWORD" -ge 2 ] && [ "${COMP_WORDS[1]}" = "geofiles" ]; then
         COMPREPLY=( $(compgen -W "iran russia china help" -- "$cur") )
         return 0
@@ -2274,6 +2548,7 @@ usage() {
     colorized_echo cyan "Service Logs Options:"
     colorized_echo yellow "  -n, --no-follow         $(tput sgr0)✓  Show logs once without following"
     echo
+    echo "  connection-string ADDRESS   Print a private connection string for the panel"
     colorized_echo cyan "Node Information:"
     colorized_echo magenta "  Node IP: $NODE_IP_V4"
     local service_port=""
@@ -2501,8 +2776,14 @@ renew_cert_command() {
 
 # Main CLI dispatch handler for pg-node.
 pg_node_main() {
+    if [[ "$1" == connection-string ]]; then
+        check_running_as_root
+        [[ $# == 2 ]] || { echo "Usage: $APP_NAME connection-string ADDRESS" >&2; return 1; }
+        export_node_connection "$2"
+        return
+    fi
     # Bring existing env SSL paths in line with the current APP_NAME (safe no-op if not installed/default)
-    sync_env_ssl_paths
+    if [[ "$ENROLLING" != true ]]; then sync_env_ssl_paths; fi
 
     case "$1" in
     install)
