@@ -239,6 +239,26 @@ grep -q 'Node startup failed' "$work/log"
 [[ -e "$ENV_FILE" && -e "$SSL_KEY_FILE" ]]
 rm -rf "$APP_DIR" "$DATA_DIR"
 
+# A normal installation prints the same string, and a problem with it never fails the installation.
+plain_install() (
+    unset JOIN_ADDRESS JOIN_URL JOIN_SECRET JOIN_STATUS
+    ENROLLING=false NODE_IP_V4=203.0.113.10 SERVICE_PORT=63001 API_KEY=00010203-0405-0607-0809-0a0b0c0d0e0f
+    install_node_script() { :; }
+    pg_node_main install --self-signed --service-port 63001 --use-rest --no-install-service
+)
+NODE_IP=203.0.113.10 plain_install >"$work/log" 2>&1
+grep -Fxq "$(export_node_connection 203.0.113.10)" "$work/log"
+grep -q 'BEGIN CERTIFICATE' "$work/log"
+rm -rf "$APP_DIR" "$DATA_DIR"
+# Without a detected public address there is nothing useful to encode.
+NODE_IP=127.0.0.1 plain_install >"$work/log" 2>&1
+grep -q 'edge1 connection-string ADDRESS' "$work/log"
+if grep -q 'pasarguard://' "$work/log"; then exit 1; fi
+rm -rf "$APP_DIR" "$DATA_DIR"
+(export_node_connection() { return 1; }; NODE_IP=203.0.113.10 plain_install) >"$work/log" 2>&1
+grep -q 'edge1 connection-string ADDRESS' "$work/log"
+rm -rf "$APP_DIR" "$DATA_DIR"
+
 # The early refusal must look at the selected instance, not the default one.
 mkdir -p "$work/opt/pg-node" "$work/early"
 sed -e "s|/opt/|$work/opt/|g" -e "s|/var/lib/|$work/var/|g" \

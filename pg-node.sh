@@ -1351,6 +1351,22 @@ report_join_progress() {
     (join_request progress "$JOIN_STATUS" 3 <<<"$1" >/dev/null 2>&1 || true) &
 }
 
+# Offer the connection string after a normal installation. The node already works, so nothing here may fail it.
+show_connection_string() {
+    local connection=""
+    if ! command -v python3 >/dev/null; then
+        (install_package python3) || true
+    fi
+    colorized_echo blue "================================"
+    if [[ "$NODE_IP" != 127.0.0.1 ]] && connection=$(export_node_connection "$NODE_IP"); then
+        colorized_echo magenta "Or, with panel v6.0.0 or newer, paste this connection string into Add Node. It contains the API Key, keep it private:"
+        printf '%s\n' "$connection"
+        colorized_echo magenta "If the panel reaches this node at another address than $NODE_IP, run: $APP_NAME connection-string ADDRESS"
+    else
+        colorized_echo magenta "Panel v6.0.0 or newer can also add this node with a connection string. To print it, run: $APP_NAME connection-string ADDRESS"
+    fi
+}
+
 finish_join() {
     local connection result attempt
     connection=$(export_node_connection "$JOIN_ADDRESS") || return 1
@@ -1593,6 +1609,7 @@ EOF
     colorized_echo blue "================================"
     colorized_echo magenta "Next, use the API Key (UUID v4) in pasarguard Panel: "
     colorized_echo red "${API_KEY}"
+    show_connection_string
 }
 # Uninstall node containers, configuration, scripts, and optionally data directories.
 uninstall_command() {

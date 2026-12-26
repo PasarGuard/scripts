@@ -209,7 +209,7 @@ If the panel already received the registration but cannot connect, check the add
 
 #### `connection-string ADDRESS`
 
-Print a connection string locally for a compatible existing node or recover it after an unattended install. Run this in a private terminal with Python 3 and OpenSSL installed. Replace the example address with the name or IP used by the panel.
+Print a connection string locally for a compatible existing node or recover it after an unattended install. A normal `pg-node install` also prints it at the end, for the public IP address it detected. Run this in a private terminal with Python 3 and OpenSSL installed. Replace the example address with the name or IP used by the panel.
 
 ```bash
 sudo pg-node connection-string node.example.org
